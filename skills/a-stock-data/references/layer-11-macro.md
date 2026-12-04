@@ -400,7 +400,7 @@ def lpr_history():
 ### 11.6 全球宏观日历（华尔街见闻）（V3.9.0 新增）
 
 经济数据的公布值 / 预期 / 前值 + 重要事件（央行议息等）。区间含两端最多 92 天，接口单次只允许一周，本函数按 7 天切片。
-`importance` 1–4，数字越大越重要（实测 4 = 工业增加值、社零这类头条数据）；`kind`：`data` 经济数据 / `event` 事件。
+`importance` 1–4，数字越大越重要（实测 4 = 工业增加值、社零这类头条数据）；0 = 见闻没评级（V3.10.5，#66：2026-11 实测 731 条里有 2 条，都是公司财报会、新品发布会这类事件），默认 `min_importance=1` 不含它们，要看就传 0；`kind`：`data` 经济数据 / `event` 事件。
 已开始的整周返回 0 条说明接口异常，抛 `RuntimeError`；单日、周末或三周以后的日期可能确实没有条目，整个区间为空时抛 `ValueError`。
 
 <!-- v39-macro-calendar:start -->
@@ -422,18 +422,19 @@ def macro_calendar(start, end=None, country=None, min_importance=1):
 
     start/end: 'YYYY-MM-DD'（北京时间，含两端）；end 默认 start 后 6 天；区间含两端最多 92 天。
     接口单次只允许一周，本函数按 7 天切片。country 例: '中国' / '美国'；
-    importance 1–4，数字越大越重要（实测 4 = 工业增加值、社零这类头条数据），min_importance 按它过滤。
+    importance 1–4，数字越大越重要（实测 4 = 工业增加值、社零这类头条数据），0 = 没评级（少数公司事件）；
+    min_importance 按它过滤，默认 1 不含没评级的，传 0 全要。
     kind: data=经济数据，event=事件。
     满 7 天且已开始的窗口 0 条抛 RuntimeError（实测过去任一周都有 150 条以上）；
     单日、周末或三周以后的日期可能确实为空（2026-09-19 周六 0 条），整个区间都没有条目时抛 ValueError；
-    min_importance 只收 1–4，区间有条目但按 country / min_importance 筛完为空也抛 ValueError（不返回空表）。
+    min_importance 只收 0–4，区间有条目但按 country / min_importance 筛完为空也抛 ValueError（不返回空表）。
     """
     first = datetime.strptime(_v39_date(start), "%Y-%m-%d").date()
     last = datetime.strptime(_v39_date(end), "%Y-%m-%d").date() if end else first + timedelta(days=6)
     if first > last or (last - first).days > 91:
         raise ValueError("区间需满足 start ≤ end 且含两端不超过 92 天")
-    if isinstance(min_importance, bool) or str(min_importance) not in ("1", "2", "3", "4"):
-        raise ValueError("min_importance 只能是 1–4（数字越大越重要）")
+    if isinstance(min_importance, bool) or str(min_importance) not in ("0", "1", "2", "3", "4"):
+        raise ValueError("min_importance 只能是 0–4（数字越大越重要，0 = 连没评级的也要）")
     rows, cursor, url = {}, first, WSCN_MACRO_URL
     today = datetime.now(_CN_TZ).date()
     while cursor <= last:
@@ -465,9 +466,9 @@ def macro_calendar(start, end=None, country=None, min_importance=1):
                 raise RuntimeError(f"华尔街见闻 请求 {cursor}~{stop} 却返回了 {when:%Y-%m-%d} 的条目，结果不可信")
             # 各段互不重叠，2026-09-20 实测 31 周 5976 条没有重复 id；重复了按 id 存会静默丢掉一条
             level = item.get("importance")
-            if isinstance(level, bool) or not isinstance(level, int) or level not in (1, 2, 3, 4):
+            if isinstance(level, bool) or not isinstance(level, int) or level not in (0, 1, 2, 3, 4):
                 # 不校验的话 importance=True/99 会照常出表，"2" 还会让下面的筛选漏出原生 TypeError
-                raise RuntimeError(f"华尔街见闻宏观日历 importance 超出 1–4: {level!r}")
+                raise RuntimeError(f"华尔街见闻宏观日历 importance 超出 0–4: {level!r}")
             if item["id"] in rows:
                 raise RuntimeError(f"华尔街见闻宏观日历 id {item['id']!r} 出现两次，结果不可信")
             rows[item["id"]] = {
