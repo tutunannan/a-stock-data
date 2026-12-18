@@ -220,3 +220,100 @@ print(days.loc[days.is_open, "date"].tolist())
 [AKShare 国证](https://github.com/akfamily/akshare/blob/main/akshare/index/index_cni.py)、
 [Qlib 交易日历](https://github.com/microsoft/qlib/blob/main/scripts/data_collector/utils.py)。
 本实现直接读取官方文件/API，不调用上述项目的包装库。
+
+### 12.5 指数官方日线 — 中证 / 国证（V3.11.0 新增）
+
+编制方自己发的日线，覆盖行情软件里没有的策略、主题指数（如 `H30269` 红利低波、`932000` 中证 2000）。先执行共用 helper 代码块。
+`provider="csi"` 另带**滚动市盈率** `pe_ttm` 的逐日历史，沪深 300 从 2005 年起 5,000 多行一次取回。
+
+> - `pe_ttm` 对应官网的「滚动市盈率」（接口字段名叫 `peg`，官网自己的字段表里写的是滚动市盈率，和 PEG 无关）。它与 §12.3 的
+>   两种 PE 不是一个口径：2026-12-11 沪深 300 这里是 13.02，§12.3 是 13.71 / 15.02，别混着比。
+> - **国证的成交量额只算成分股**：深证成指这里是 500 只成分股合计，行情软件（含 §1.9）给的是深市全部股票，约为它的两倍或更多；价格完全一致。
+> - 国证当天的日线更新得晚：12-14 晚上 7 点还只到 12-11，中证当天就有。
+> - 2024 年以来逐日与 §1.9 比对（中证 714 个、国证 713 个共同交易日），沪深 300、中证 500、上证指数、深证成指、创业板指的开高低收全部一致。
+
+<!-- v311-index-daily:start -->
+```python
+from datetime import datetime, timedelta, timezone
+
+
+@_v39_contract
+def index_daily(index_code, start, end=None, provider="csi"):
+    """指数官方日线：中证指数公司（'csi'，沪深 300 / 中证系列 / 上证系列）或国证指数（'cni'，399xxx / 980xxx 等）。
+
+    返回 date / open / high / low / close / change_pct / volume（股）/ amount（元）/ pe_ttm。
+    两家官方单位不同，这里统一换算：中证给股和亿元，国证给万手和亿元。amount 因此只精确到百万元。
+    pe_ttm 只有中证给（官网字段名叫 peg，数值是滚动市盈率；早年和部分指数为空），国证恒为 None。
+    中证当天的数据要等收盘后才有；部分中证指数早年只有收盘价，开高低为 None。
+    ⚠️ 中证接口遇到起始日不是交易日时，会把下一个交易日的数据冒充成起始日那天多给一行（2026-12-14 实测，
+    起始日传周六 12-05 会多出一行「12-05」），本函数从更早的日期取起再裁掉，不会带出这一行。
+    """
+    if provider not in ("csi", "cni"):
+        raise ValueError("provider 只能是 csi（中证）或 cni（国证）")
+    code = str(index_code).strip().upper()
+    if not re.fullmatch(r"[0-9A-Z]{6}", code):
+        raise ValueError("index_code 要 6 位指数代码，例如 000300 / H30269 / 399001")
+    first = _v39_date(start)
+    last = _v39_date(end) if end else datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+    if first > last:
+        raise ValueError("start 不能晚于 end")
+    rows = []
+    if provider == "csi":
+        url = "https://www.csindex.com.cn/csindex-home/perf/index-perf"
+        earlier = (datetime.strptime(first, "%Y-%m-%d") - timedelta(days=15)).strftime("%Y%m%d")
+        payload = _v39_json(_v39_http(url, params={"indexCode": code, "startDate": earlier,
+                                                   "endDate": last.replace("-", "")},
+                                      headers={"Referer": "https://www.csindex.com.cn/"}))
+        if not isinstance(payload, dict) or str(payload.get("code")) != "200":
+            raise RuntimeError(f"中证指数返回错误: {str(payload)[:160]}")
+        for rec in _v39_rows(payload.get("data"), "中证指数日线"):
+            if rec["indexCode"] != code:
+                raise RuntimeError(f"中证返回了 {rec['indexCode']}，不是请求的 {code}")
+            amount = _v39_num(rec["tradingValue"])
+            rows.append({"date": _v39_src_date(rec["tradeDate"]), "name": rec["indexNameCn"],
+                         **{k: _v39_num(rec[k]) for k in ("open", "high", "low")},
+                         "close": _v39_req_num(rec["close"], "收盘"), "change_pct": _v39_num(rec["changePct"]),
+                         "volume": _v39_num(rec["tradingVol"]),
+                         "amount": None if amount is None else round(amount * 1e8, 2), "pe_ttm": _v39_num(rec["peg"])})
+    else:
+        url = "http://hq.cnindex.com.cn/market/market/getIndexDailyDataWithDataFormat"
+        payload = _v39_json(_v39_http(url, params={"indexCode": code, "startDate": first, "endDate": last,
+                                                   "frequency": "day"}, headers={"Referer": "http://www.cnindex.com.cn/"}))
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict) or payload.get("code") != 200:
+            raise RuntimeError(f"国证指数返回错误: {str(payload)[:160]}")
+        fields = data.get("item")
+        if fields != ["timestamp", "current", "high", "open", "low", "close", "chg", "percent", "amount", "volume", "avg"]:
+            raise RuntimeError(f"国证指数日线的列改变: {fields}")
+        if data.get("indexCode") != code:
+            raise RuntimeError(f"国证返回了 {data.get('indexCode')}，不是请求的 {code}")
+        for values in data.get("data") or []:
+            if not isinstance(values, list) or len(values) != len(fields):
+                raise RuntimeError(f"国证指数日线行格式改变: {str(values)[:120]}")
+            rec = dict(zip(fields, values))
+            amount, volume = _v39_num(rec["amount"]), _v39_num(rec["volume"])
+            percent = rec["percent"]
+            rows.append({"date": _v39_src_date(rec["timestamp"]), "name": data.get("indexName"),
+                         **{k: _v39_num(rec[k]) for k in ("open", "high", "low")},
+                         "close": _v39_req_num(rec["close"], "收盘"),
+                         "change_pct": _v39_num(percent.rstrip("%") if isinstance(percent, str) else percent),
+                         "volume": None if volume is None else round(volume * 1e6),
+                         "amount": None if amount is None else round(amount * 1e8, 2), "pe_ttm": None})
+    rows = [r for r in rows if first <= r["date"] <= last]
+    if not rows:
+        raise ValueError(f"{'中证' if provider == 'csi' else '国证'}没有 {code} 在 {first}~{last} 的日线"
+                         "（代码不属于这家 / 区间内无交易日）")
+    frame = _v39_frame(rows, provider, url)
+    frame.insert(0, "code", code)
+    frame = frame.sort_values("date").reset_index(drop=True)
+    if frame.duplicated(["date"]).any():
+        raise RuntimeError("指数日线同一天出现两次")
+    return frame
+```
+<!-- v311-index-daily:end -->
+
+```python
+hs300 = index_daily("000300", "2005-01-01")                     # 带滚动市盈率历史
+low_vol = index_daily("H30269", "2024-01-01")
+sz = index_daily("399001", "2024-01-01", provider="cni")
+```

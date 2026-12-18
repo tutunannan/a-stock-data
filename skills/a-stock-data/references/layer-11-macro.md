@@ -501,4 +501,303 @@ lpr = lpr_history()
 cal = macro_calendar("2026-09-21", country="中国", min_importance=3)
 ```
 
+### 11.7 国家统计局数据库 — CPI / PPI / 工业 / 社零 / M2 / GDP……（V3.11.0 新增）
+
+统计局新版「国家数据」网站的官方接口，全国口径、零鉴权。常用的 10 组给了名字，其余的用 `nbs_catalog()` 一级级往下找。
+
+| `indicator` | 内容 | 频率 / 最早（实测） |
+|---|---|---|
+| `cpi` | 居民消费价格指数及八大类（上年同月 = 100） | 月 / 1998-01 |
+| `ppi` | 工业生产者出厂价格指数（上年同月 = 100） | 月 / 1993-01 |
+| `industrial` | 规上工业增加值同比、累计增长 | 月 / 1998-07 |
+| `retail` | 社会消费品零售总额 | 月 / 1990-01 |
+| `fixed_investment` | 固定资产投资、民间投资累计增长 | 月 / 1998-02 |
+| `unemployment` | 城镇调查失业率（含分年龄） | 月 / 2018-01 |
+| `money_supply` | M2 / M1 / M0 期末值与同比 | 月 / 1999-12 |
+| `trade` | 进出口总值（千美元）与同比 | 月 / 1995-01 |
+| `gdp` / `gdp_growth` | GDP 及分行业增加值（亿元）/ 同比指数（上年同期 = 100） | 季 / 1992Q1、1993Q1 |
+
+> - 返回长表：`period` / `indicator` / `value` / `unit` / `table`，要宽表自己 `pivot`。没发布的期不返回（接口会给空值行，已跳过）。
+> - **CPI / PPI 是指数不是涨幅**：100.6 = 同比涨 0.6%。分类口径每五年换一次，`cpi` 会自动把四段目录拼起来，但分类名跨段不完全相同。
+> - 每年 1、2 月的工业、社零、投资统计局只发累计值，当月值缺是正常的。统计局会修订历史数，取到的是当前版本，不是当时首发的数。
+> - 一次约 5 秒（要先走目录），CPI 跨段约 14 秒；别并发。PMI 仍用 §11.2（带大中小型企业分档）。
+
+<!-- v311-nbs:start -->
+```python
+import json
+from datetime import datetime, timedelta, timezone
+
+NBS_BASE = "https://data.stats.gov.cn/dg/website/publicrelease/web/external"
+_NBS_HEADERS = {"Referer": "https://data.stats.gov.cn/dg/website/page.html", "Content-Type": "application/json"}
+_NBS_FREQ = {"month": (1, "MM"), "quarter": (2, "SS"), "year": (3, "YY")}
+# 常用指标 → (频率, 目录路径)。最后一级按「开头相同」匹配：CPI 的目录按基期拆成四段，要一起取才是完整历史
+NBS_PRESETS = {
+    "cpi": ("month", ["价格指数", "居民消费价格分类指数(上年同月=100)", "全国居民消费价格分类指数(上年同月=100)"]),
+    "ppi": ("month", ["价格指数", "工业生产者出厂价格分类指数", "工业生产者出厂价格指数(上年同月=100)"]),
+    "industrial": ("month", ["工业", "规上工业增加值增长速度"]),
+    "retail": ("month", ["国内贸易", "社会消费品零售总额"]),
+    "fixed_investment": ("month", ["固定资产投资(不含农户)", "固定资产投资概况"]),
+    "unemployment": ("month", ["城镇调查失业率", "城镇调查失业率"]),
+    "money_supply": ("month", ["金融", "货币供应量"]),
+    "trade": ("month", ["对外经济", "货物进出口总额"]),
+    "gdp": ("quarter", ["国民经济核算", "国内生产总值(现价)"]),
+    "gdp_growth": ("quarter", ["国民经济核算", "国内生产总值指数"]),
+}
+
+
+def _nbs_name(text):
+    """目录名里夹着不规则空格和全半角括号，比较前统一。"""
+    return re.sub(r"\s+", "", str(text)).replace("（", "(").replace("）", ")")
+
+
+def _nbs_call(path, params=None, body=None):
+    response = _v39_http(NBS_BASE + path, params=params, headers=_NBS_HEADERS, timeout=(10, 60),
+                         method="POST" if body is not None else "GET",
+                         data=json.dumps(body) if body is not None else None)
+    payload = _v39_json(response)
+    if not isinstance(payload, dict) or payload.get("success") is not True or payload.get("data") is None:   # 没有数据时是空列表，不是 null
+        raise RuntimeError(f"国家统计局返回错误: {str(payload)[:160]}")
+    return payload["data"]
+
+
+def _nbs_children(pid, freq):
+    return _v39_rows(_nbs_call("/new/queryIndexTreeAsync", {"pid": pid, "code": _NBS_FREQ[freq][0]}), "统计局目录")
+
+
+def _nbs_leaf(node):
+    if not isinstance(node["isLeaf"], bool):
+        raise RuntimeError(f"统计局目录的 isLeaf 不再是布尔值: {node['isLeaf']!r}")
+    return node["isLeaf"]
+
+
+def _nbs_locate(path, freq):
+    """按名字走目录，返回 (根 id, 最后一级匹配到的节点列表)。"""
+    roots = _nbs_children("", freq)
+    if not roots:
+        raise RuntimeError("国家统计局目录是空的")
+    root, nodes = roots[0]["_id"], [roots[0]]
+    for depth, name in enumerate(path):
+        children = _nbs_children(nodes[0]["_id"], freq)
+        want = _nbs_name(name)
+        nodes = [c for c in children if _nbs_name(c["name"]) == want]
+        if not nodes and depth == len(path) - 1:
+            nodes = [c for c in children if _nbs_name(c["name"]).startswith(want)]
+        if not nodes:
+            raise ValueError(f"统计局目录里没有「{name}」；这一级有: " + " / ".join(_nbs_name(c["name"]) for c in children))
+    return root, nodes
+
+
+@_v39_contract
+def nbs_catalog(path=(), freq="month"):
+    """浏览国家统计局数据目录：返回 path 这一级下面的条目名（is_leaf=True 的可以交给 nbs_data 取数）。"""
+    if freq not in _NBS_FREQ:
+        raise ValueError("freq 只能是 month / quarter / year")
+    _, nodes = _nbs_locate(list(path), freq)
+    rows = [{"name": _nbs_name(c["name"]), "is_leaf": _nbs_leaf(c)}
+            for node in nodes for c in _nbs_children(node["_id"], freq)]
+    return _v39_frame(rows, "nbs", NBS_BASE + "/new/queryIndexTreeAsync", ["name", "is_leaf"])
+
+
+def _nbs_period(value, freq):
+    """'2026' / '2026-11' / '2026Q3' → (接口的期码, 可比较的 6 位数字)。"""
+    text = str(value).strip().upper()
+    suffix = _NBS_FREQ[freq][1]
+    if freq == "year":
+        match = re.fullmatch(r"([0-9]{4})", text)
+        if match:
+            return text + suffix
+    elif freq == "quarter":
+        match = re.fullmatch(r"([0-9]{4})-?Q([1-4])", text)
+        if match:
+            return f"{match.group(1)}0{match.group(2)}{suffix}"
+    else:
+        match = re.fullmatch(r"([0-9]{4})-?(0[1-9]|1[0-2])", text)
+        if match:
+            return match.group(1) + match.group(2) + suffix
+    raise ValueError(f"{value!r} 不是 {freq} 的写法：月 '2026-11'、季 '2026Q3'、年 '2026'")
+
+
+@_v39_contract
+def nbs_data(indicator, start, end=None, freq=None):
+    """国家统计局数据库（官方，全国口径）：CPI / PPI / 工业 / 社零 / 投资 / 失业率 / M2 / 进出口 / GDP，以及目录里的任意指标。
+
+    indicator: NBS_PRESETS 里的名字（'cpi' 'ppi' 'industrial' 'retail' 'fixed_investment' 'unemployment'
+               'money_supply' 'trade' 'gdp' 'gdp_growth'），或 nbs_catalog() 一级级查到的目录路径列表（须同时给 freq）。
+    start / end: 月 '2025-01'、季 '2025Q1'、年 '2020'；end 默认到今年底。
+    返回长表：period / indicator / value / unit / table。还没发布的期不返回；一期都没有抛 ValueError。
+    CPI、PPI 是「上年同月 = 100」的指数，100.6 表示同比涨 0.6%；统计局每年 1、2 月的工业和社零只发累计值。
+    """
+    if isinstance(indicator, str):
+        if indicator not in NBS_PRESETS:
+            raise ValueError("indicator 只能是 " + " / ".join(NBS_PRESETS) + "，或目录路径列表")
+        preset_freq, path = NBS_PRESETS[indicator]
+        if freq not in (None, preset_freq):
+            raise ValueError(f"{indicator} 是 {preset_freq} 数据")
+        freq = preset_freq
+    else:
+        path = list(indicator)
+        if freq not in _NBS_FREQ or not path:
+            raise ValueError("传目录路径时要同时给 freq：month / quarter / year")
+    this_year = datetime.now(timezone(timedelta(hours=8))).year
+    first = _nbs_period(start, freq)
+    last = _nbs_period(end if end else {"month": f"{this_year}-12", "quarter": f"{this_year}Q4",
+                                        "year": str(this_year)}[freq], freq)
+    if first > last:
+        raise ValueError("start 不能晚于 end")
+    root, nodes = _nbs_locate(path, freq)
+    rows = []
+    for node in nodes:
+        if not _nbs_leaf(node):
+            raise ValueError(f"「{_nbs_name(node['name'])}」下面还有分类，请用 nbs_catalog() 再往下选一级")
+        listing = _nbs_call("/new/queryIndicatorsByCid", {"cid": node["_id"], "dt": "", "name": ""})
+        ids = [item["_id"] for item in _v39_rows(listing.get("list") if isinstance(listing, dict) else None, "统计局指标")]
+        if not ids:
+            raise RuntimeError(f"统计局「{_nbs_name(node['name'])}」没有指标")
+        periods = _nbs_call("/stream/esData", body={
+            "cid": node["_id"], "indicatorIds": ids, "daCatalogId": "", "showType": "1", "rootId": root,
+            "das": [{"text": "全国", "value": "000000000000"}], "dts": [f"{first}-{last}"]})
+        for period in _v39_rows(periods, "统计局数据"):
+            stamp = str(period["code"])
+            if not re.fullmatch(r"[0-9]{4}([0-9]{2})?" + _NBS_FREQ[freq][1], stamp) or not first <= stamp <= last:
+                raise RuntimeError(f"统计局返回了请求区间以外的期 {stamp}")
+            label = {"month": f"{stamp[:4]}-{stamp[4:6]}", "quarter": f"{stamp[:4]}Q{stamp[5:6]}",
+                     "year": stamp[:4]}[freq]
+            if not isinstance(period["values"], list):           # 还没发布的期也给空列表或空值，不给 null
+                raise RuntimeError(f"统计局 {label} 的数据不是列表: {str(period['values'])[:80]}")
+            for cell in _v39_rows(period["values"], "统计局数据"):
+                value = _v39_num(cell["value"])
+                if value is not None:
+                    rows.append({"period": label, "indicator": _nbs_name(cell["i_showname"]), "value": value,
+                                 "unit": None if cell.get("du_name") in ("无", "", None) else cell["du_name"],
+                                 "table": _nbs_name(node["name"])})
+    if not rows:
+        raise ValueError(f"统计局在 {start}~{end or '现在'} 没有已发布的数据")
+    frame = _v39_frame(rows, "nbs", NBS_BASE + "/stream/esData")
+    if frame.duplicated(["period", "indicator", "table"]).any():
+        raise RuntimeError("统计局同一期同一指标出现两次，结果不可信")
+    return frame.sort_values(["period", "table", "indicator"]).reset_index(drop=True)
+```
+<!-- v311-nbs:end -->
+
+```python
+cpi = nbs_data("cpi", "2025-01")
+head = cpi[cpi.indicator == "居民消费价格指数(上年同月=100)"][["period", "value"]]
+gdp = nbs_data("gdp_growth", "2024Q1")
+nbs_catalog([], "year")                                        # 年度数据有哪些大类
+people = nbs_data(["人口", "总人口"], "2015", freq="year")     # 目录里的任意指标
+```
+
+### 11.8 人民币中间价与 Shibor — 外汇交易中心官方（V3.11.0 新增）
+
+`cny_central_parity()` 25 个货币对的中间价（实测 2006 年起可取）；`shibor_rates()` 隔夜到 1 年 8 档（2006-10 起，单位 %）。
+官网一次最多给一年，函数按 360 天自动切片。货币对照来源写法：`100JPY/CNY` 是 100 日元兑人民币，`CNY/KRW` 是 1 人民币兑韩元。
+
+<!-- v311-chinamoney:start -->
+```python
+from datetime import datetime, timedelta, timezone
+
+CHINAMONEY_API = "https://www.chinamoney.com.cn/ags/ms/"
+CNY_PAIRS = ("USD/CNY EUR/CNY 100JPY/CNY HKD/CNY GBP/CNY AUD/CNY NZD/CNY SGD/CNY CHF/CNY CAD/CNY CNY/MOP CNY/MYR "
+             "CNY/RUB CNY/ZAR CNY/KRW CNY/AED CNY/SAR CNY/HUF CNY/PLN CNY/DKK CNY/SEK CNY/NOK CNY/TRY CNY/MXN CNY/THB").split()
+_SHIBOR_TENORS = {"ON": "on", "1W": "1w", "2W": "2w", "1M": "1m", "3M": "3m", "6M": "6m", "9M": "9m", "1Y": "1y"}
+
+
+def _chinamoney_windows(start, end):
+    """货币网一次最多给一年：按 360 天切片。"""
+    first = datetime.strptime(_v39_date(start), "%Y-%m-%d").date()
+    last = (datetime.strptime(_v39_date(end), "%Y-%m-%d").date() if end
+            else datetime.now(timezone(timedelta(hours=8))).date())
+    if first > last:
+        raise ValueError("start 不能晚于 end")
+    while first <= last:
+        stop = min(first + timedelta(days=359), last)
+        yield first.isoformat(), stop.isoformat()
+        first = stop + timedelta(days=1)
+
+
+def _chinamoney_call(path, params, referer):
+    response = _v39_http(CHINAMONEY_API + path, params=params, headers={"Referer": referer},
+                         session=V39_RETRY_SESSION)
+    payload = _v39_json(response)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict) or str((payload.get("head") or {}).get("rep_code")) != "200":
+        raise RuntimeError(f"货币网返回错误: {str(payload)[:160]}")
+    if data.get("flagMessage"):
+        raise RuntimeError(f"货币网拒绝了请求: {data['flagMessage']}")
+    return data, _v39_rows(payload.get("records"), "货币网 records")
+
+
+@_v39_contract
+def cny_central_parity(start, end=None, pairs=("USD/CNY", "EUR/CNY", "100JPY/CNY", "HKD/CNY")):
+    """人民币汇率中间价（外汇交易中心官方，每个交易日 9:15 公布）。返回长表 date / pair / rate。
+
+    pairs: 货币对，写法照来源：'USD/CNY'、'100JPY/CNY'（100 日元兑人民币）、'CNY/KRW'（1 人民币兑韩元）等共 25 个；
+           传 None 取全部。早年还没挂牌的货币对没有行。
+    """
+    wanted = list(pairs) if pairs is not None else None
+    if wanted is not None and (isinstance(pairs, str) or not wanted or not set(wanted) <= set(CNY_PAIRS)):
+        raise ValueError("pairs 要传货币对列表（取全部传 None），可选: " + " ".join(CNY_PAIRS))
+    rows, url = [], CHINAMONEY_API + "cm-u-bk-ccpr/CcprHisNew"
+    for begin, stop in _chinamoney_windows(start, end):
+        page, pages, total, records, columns = 1, 1, None, [], []
+        while page <= pages:
+            data, batch = _chinamoney_call("cm-u-bk-ccpr/CcprHisNew", {
+                "startDate": begin, "endDate": stop, "currency": ",".join(wanted or []), "pageNum": page,
+                "pageSize": 50}, "https://www.chinamoney.com.cn/chinese/bkccpr/")
+            size = (_v39_count(data["pageTotal"], "中间价页数"), _v39_count(data["total"], "中间价条数"))
+            if page > 1 and size != (pages, total):
+                raise RuntimeError(f"中间价翻页时总数从 {(pages, total)} 变成 {size}，请重试")
+            pages, total = size
+            labels = _v39_labels(data["searchlist"] if wanted else data["head"], "中间价货币对")
+            if (page > 1 and labels != columns) or (wanted and set(labels) != set(wanted)):
+                raise RuntimeError(f"中间价第 {page} 页的货币对是 {labels}，和请求或前一页不一致")
+            columns = labels
+            records.extend(batch)
+            page += 1
+        if len(records) != total:
+            raise RuntimeError(f"中间价 {begin}~{stop} 应有 {total} 天，实际 {len(records)} 天")
+        for rec in records:
+            day = _v39_src_date(rec["date"])
+            if not begin <= day <= stop or not isinstance(rec["values"], list) or len(rec["values"]) != len(columns):
+                raise RuntimeError(f"中间价行格式改变: {str(rec)[:120]}")
+            rows.extend({"date": day, "pair": pair, "rate": _v39_num(value)}
+                        for pair, value in zip(columns, rec["values"]) if _v39_num(value) is not None)
+    if not rows:
+        raise ValueError("所给区间没有人民币中间价（非交易日或太早）")
+    frame = _v39_frame(rows, "chinamoney", url).sort_values(["pair", "date"]).reset_index(drop=True)
+    if frame.duplicated(["date", "pair"]).any():
+        raise RuntimeError("人民币中间价同一天同一货币对出现两次")
+    return frame
+
+
+@_v39_contract
+def shibor_rates(start, end=None):
+    """上海银行间同业拆放利率 Shibor（官方，2006-10 起每个交易日 11:00 公布）：隔夜到 1 年共 8 档，单位 %。"""
+    rows, url = [], CHINAMONEY_API + "cm-u-bk-shibor/ShiborHis"
+    for begin, stop in _chinamoney_windows(start, end):
+        data, records = _chinamoney_call("cm-u-bk-shibor/ShiborHis", {"lang": "cn", "startDate": begin, "endDate": stop},
+                                      "https://www.chinamoney.com.cn/chinese/bkshibor/")
+        for key in ("total", "totalCount"):                  # 现在不分页、没有这两个字段；哪天改成分页就核对
+            if data.get(key) is not None and _v39_count(data[key], "Shibor 条数") != len(records):
+                raise RuntimeError(f"Shibor {begin}~{stop} 应有 {data[key]} 天，实际 {len(records)} 天")
+        for rec in records:
+            day = _v39_src_date(rec["showDateCN"])
+            if not begin <= day <= stop:
+                raise RuntimeError(f"Shibor 请求 {begin}~{stop} 却返回了 {day}")
+            rows.append({"date": day, **{dest: _v39_req_num(rec[src], f"Shibor {src}")
+                                         for src, dest in _SHIBOR_TENORS.items()}})
+    if not rows:
+        raise ValueError("所给区间没有 Shibor（非交易日，或早于 2006-10-08）")
+    frame = _v39_frame(rows, "chinamoney", url).sort_values("date").reset_index(drop=True)
+    if frame.duplicated(["date"]).any():
+        raise RuntimeError("Shibor 同一天出现两次")
+    return frame
+```
+<!-- v311-chinamoney:end -->
+
+```python
+usd = cny_central_parity("2024-01-01", pairs=["USD/CNY"])
+shibor = shibor_rates("2024-01-01")
+```
+
 ---

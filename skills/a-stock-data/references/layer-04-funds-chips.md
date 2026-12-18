@@ -478,4 +478,98 @@ sh = etf_shares("2026-09-18", "SH")
 sz = etf_shares("2026-09-18", "SZ")     # 若深交所最新快照不是这一天，会抛 ValueError 并告诉快照日期
 ```
 
+### 4.8 ETF 申购赎回清单 PCF — 交易所官方（V3.11.0 新增）
+
+一篮子里每只成分的代码、数量、能不能用现金替代，加最小申赎单位、上一日净值、预估现金差额。看 ETF 实际持有什么、
+算折溢价时用。沪市只有当前这一份；深市按交易日存档，实测 2023-01-03 可取。
+
+`substitute_rule`：0 禁止 / 1 允许 / 2 必须现金替代，其他代码只给原始 `substitute_flag`。黄金、货币、跨境 ETF 的清单很短
+（518880 只有 1 行），不代表基金只持有这些。申购和赎回的溢折价比例、现金替代金额分列给出；`is_cash_row=True` 是「申赎现金」占位行，不是证券。`nav` 是**上一交易日**的单位净值。
+
+<!-- v311-etf-pcf:start -->
+```python
+import xml.etree.ElementTree as ElementTree
+from datetime import datetime, timedelta, timezone
+
+_PCF_FLAGS = {"0": "禁止现金替代", "1": "允许现金替代", "2": "必须现金替代"}      # 其他代码只给原始标志，不猜
+
+
+def _pcf_fields(node):
+    """XML 节点的直接子元素 → {去掉命名空间的标签: 文本}。"""
+    return {child.tag.split("}")[-1]: (child.text or "").strip() for child in node}
+
+
+@_v39_contract
+def etf_pcf(code, date=None):
+    """ETF 申购赎回清单（PCF，交易所官方）：一篮子成分、数量、现金替代标志，加最小申赎单位和上一日净值。
+
+    沪市 ETF 只有当前这一份（date 给了就核对，对不上抛 ValueError）；深市按交易日存档，实测 2023-01 起可取。
+    每行一只成分；creation_unit / nav / nav_per_cu / estimated_cash 是整只 ETF 的值，每行重复。nav 是上一交易日的单位净值。
+    申购和赎回分开给：premium_ratio 申购溢价比例、discount_ratio 赎回折价比例；creation_cash 申购替代金额、
+    redemption_cash 赎回替代金额（元，深市这两个数常不一样；沪市来源只有一个「替代金额」，两列填同一个数）。
+    is_cash_row=True 是「申赎现金」占位行（代表用现金代替的那部分成分，深市代码写 159900），不是证券，算持仓时去掉。
+    """
+    digits, exchange = norm_ticker(code), get_prefix(code)
+    if not digits.startswith(("5", "15", "16")):
+        raise ValueError(f"{code!r} 不是沪深 ETF 代码（沪 5 开头、深 15 / 16 开头）")
+    want = _v39_date(date).replace("-", "") if date else None
+    if exchange == "sh":
+        url = "https://query.sse.com.cn/etfDownload/downloadETF2Bulletin.do"
+        response = _v39_http(url, params={"fundCode": digits}, headers={"Referer": "https://www.sse.com.cn/"})
+        names = {"code": "InstrumentID", "name": "InstrumentName", "quantity": "Quantity", "flag": "SubstitutionFlag",
+                 "premium": "CreationPremiumRate", "discount": "RedemptionDiscountRate",
+                 "creation": "SubstitutionCashAmount", "redemption": "SubstitutionCashAmount"}
+        id_field, cash_field, count_field = "FundInstrumentID", "EstimatedCashComponent", "RecordNumber"
+    else:
+        day = want or datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d")
+        url = f"https://reportdocs.static.szse.cn/files/text/ETFDown/pcf_{digits}_{day}.xml"
+        response = _v39_http(url, headers={"Referer": "https://www.szse.cn/"}, allow_status=(404,))
+        if response.status_code == 404:
+            raise ValueError(f"深交所没有 {digits} 在 {day} 的申赎清单（非交易日 / 当天还没发布 / 不是 ETF）")
+        names = {"code": "UnderlyingSecurityID", "name": "UnderlyingSymbol", "quantity": "ComponentShare",
+                 "flag": "SubstituteFlag", "premium": "PremiumRatio", "discount": "DiscountRatio",
+                 "creation": "CreationCashSubstitute", "redemption": "RedemptionCashSubstitute"}
+        id_field, cash_field, count_field = "SecurityID", "EstimateCashComponent", "TotalRecordNum"  # RecordNum 只数深市成分
+    try:
+        root = ElementTree.fromstring(response.content)
+    except ElementTree.ParseError as exc:
+        if exchange == "sh" and b'"success":"false"' in response.content:
+            # 代码不存在和上交所真的繁忙，回的是同一句「系统繁忙」；拿一只肯定有的来区分
+            if digits != "510300":
+                etf_pcf("510300")                                 # 也取不到就从这里抛 RuntimeError
+                again = _v39_http(url, params={"fundCode": digits}, headers={"Referer": "https://www.sse.com.cn/"})
+                if b'"success":"false"' in again.content:         # 来源好着、这只两次都没有
+                    raise ValueError(f"上交所没有 {digits} 的申赎清单（不是 ETF 或已终止）") from exc
+        raise RuntimeError(f"{digits} 申赎清单不是有效的 XML，来源可能繁忙或格式已变") from exc
+    head = _pcf_fields(root)
+    if head[id_field] != digits:
+        raise RuntimeError(f"交易所返回的是 {head[id_field]} 的申赎清单，不是 {digits}")
+    if exchange == "sz" and head["TradingDay"] != day:
+        raise RuntimeError(f"深交所 {day} 的文件里写的是 {head['TradingDay']} 的清单")
+    if want and head["TradingDay"] != want:
+        raise ValueError(f"{digits} 当前清单是 {head['TradingDay']} 的，不是 {want}（沪市没有历史清单）")
+    parts = [_pcf_fields(node) for node in root.iter() if node.tag.split("}")[-1] == "Component"]
+    if len(parts) != _v39_count(head[count_field], "申赎清单成分数"):
+        raise RuntimeError(f"{digits} 申赎清单应有 {head[count_field]} 只成分，实际 {len(parts)} 只")
+    shared = {"etf_code": exchange + digits, "trading_day": _v39_src_date(head["TradingDay"]),
+              "creation_unit": _v39_req_num(head["CreationRedemptionUnit"], "最小申赎单位"),
+              "nav": _v39_num(head.get("NAV")), "nav_per_cu": _v39_num(head.get("NAVperCU")),
+              "estimated_cash": _v39_num(head.get(cash_field))}
+    rows = [{**shared, "code": p[names["code"]], "name": p[names["name"]], "quantity": _v39_num(p.get(names["quantity"])),
+             "substitute_flag": p[names["flag"]], "substitute_rule": _PCF_FLAGS.get(p[names["flag"]]),
+             "premium_ratio": _v39_num(p.get(names["premium"])), "discount_ratio": _v39_num(p.get(names["discount"])),
+             "creation_cash": _v39_num(p.get(names["creation"])), "redemption_cash": _v39_num(p.get(names["redemption"])),
+             "is_cash_row": p[names["name"]] == "申赎现金"} for p in parts]
+    return _v39_frame(rows, "sse" if exchange == "sh" else "szse", response.url,
+                      None if rows else [*shared, "code", "name", "quantity", "substitute_flag", "substitute_rule",
+                                         "premium_ratio", "discount_ratio", "creation_cash", "redemption_cash",
+                                         "is_cash_row"])
+```
+<!-- v311-etf-pcf:end -->
+
+```python
+basket = etf_pcf("510300")                       # 沪市：当前清单
+old = etf_pcf("159919", "2026-12-11")            # 深市：指定交易日
+```
+
 ---

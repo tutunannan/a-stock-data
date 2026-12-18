@@ -52,12 +52,12 @@ for ln_no, title in h2_all():
     m = re.match(r"^Layer (\d+):", title)
     if m:
         layer_heads[int(m.group(1))] = (ln_no, title)
-assert sorted(layer_heads) == list(range(1, 16)), layer_heads.keys()
+assert sorted(layer_heads) == list(range(1, 17)), layer_heads.keys()
 
 SLUG = {1: "quotes", 2: "reports", 3: "signals", 4: "funds-chips", 5: "news",
         6: "basics", 7: "announcements", 8: "limit-up", 9: "options",
         10: "sentiment", 11: "macro", 12: "index", 13: "futures",
-        14: "events", 15: "convertible"}
+        14: "events", 15: "convertible", 16: "public-funds"}
 FILE_OF_LAYER = {n: f"layer-{n:02d}-{SLUG[n]}.md" for n in SLUG}
 
 # 层区间 = 本层标题行 → 下一个 H2 前
@@ -89,7 +89,7 @@ for n, (ln_no, _t) in layer_heads.items():
     "> 执行任何东财端点或 V3.9.0+ 新端点前，先执行本文件的对应代码块。\n\n"
     + "\n".join(section(L_PRE)) + "\n", encoding="utf-8")
 
-# valuation.md = 估值计算公式 + 完整调研流程（中间的「完整调研流程」是独立 H2，须跨过）
+# valuation.md = 估值计算公式 + 完整调研流程（Layer 16 插在调研流程与官方备胎之间，终点须止于 Layer 16）
 def span(a_line, b_line):
     """[a_line, b_line) 区间，去尾部空行。"""
     body = sl(a_line, b_line - 1)
@@ -100,7 +100,7 @@ def span(a_line, b_line):
 L_VAL = h2("估值计算公式")
 (REF / "valuation.md").write_text(
     "> 本文件 = 单文件版 SKILL.md 的「估值计算公式」+「完整调研流程」章节。\n\n"
-    + "\n".join(span(L_VAL, h2("官方两融与北交所行情备胎"))) + "\n", encoding="utf-8")
+    + "\n".join(span(L_VAL, layer_heads[max(layer_heads)][0])) + "\n", encoding="utf-8")
 
 # backups.md = 官方备胎 + 34 源详表 + 备用源速查（「数据源优先级」「备用源速查」是独立 H2，须跨过）
 #             + 封禁案例（自防封节移入）
@@ -138,7 +138,8 @@ DESC = (
     "舆情互动（互动易/上证e互动/热榜）、复权因子、申万行业变迁、宏观与利率（社融/PMI/中债收益率曲线/"
     "回购定盘利率/LPR/全球宏观日历）、指数成分/权重/估值/交易日历、期货与大宗商品（五家期货交易所日行情/"
     "商品与股指期权/持仓排名/期货日K/实时期货/A50/上海金）、事件驱动（业绩预告/机构调研/增减持/回购/"
-    "股权质押/新股申购）、可转债等真实数据。87端点·34来源，内嵌全部可运行代码；优先腾讯/交易所官方等"
+    "股权质押/新股申购）、可转债、公募基金（净值/持仓/排行）等真实数据。106端点·37来源，内嵌全部可运行代码；"
+    "优先腾讯/交易所官方等"
     "不封IP源，东财内置限流防封，主源被封可查备用源降级。A股概念解释、投资观点讨论等无需取数的话题不要加载本skill。"
 )
 assert len(DESC) < 1024, len(DESC)
@@ -161,7 +162,7 @@ tree = sl(L_TREE, tree_end)
 # 路由表加「文件」列
 def route_file(sec):
     sec = sec.strip()
-    m = re.match(r"^(\d+)\.", sec)
+    m = re.match(r"^(\d+)(?:\.|$)", sec)
     if m:
         return FILE_OF_LAYER[int(m.group(1))]
     return {"前置": "common.md", "官方备胎扩展": "backups.md",
@@ -207,7 +208,7 @@ main = "\n".join(
        "| 文件 | 内容 | 何时读 |", "|---|---|---|",
        "| `SKILL.md`（本文件） | 能力树、端点路由、数据源优先级与防封铁律 | 激活即载 |",
        "| `references/common.md` | 依赖安装 + 全部共用 helper（`norm_ticker`/`em_get`/`V39_RETRY_SESSION`/`tdx_client`…） | 用任何东财端点或 V3.9.0+ 端点前 |",
-       "| `references/layer-01…15-*.md` | 十五个数据层，§ 编号与单文件版一致 | 按路由表选层后 |",
+       "| `references/layer-01…16-*.md` | 十六个数据层，§ 编号与单文件版一致 | 按路由表选层后 |",
        "| `references/backups.md` | 官方两融/北交所备胎、封禁案例、34 源详表、备用源速查 | 主源被封/降级/交叉验证时 |",
        "| `references/valuation.md` | 估值公式 + 完整调研流程 | 做估值/深度调研时 |",
        "| `references/faq.md` | FAQ + 安装说明 | 疑难时 |", ""]

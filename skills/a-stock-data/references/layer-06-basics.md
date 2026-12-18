@@ -457,4 +457,53 @@ st = st_stock_list()
 print(st.attrs["coverage"], len(st), st.st_type.value_counts().to_dict())
 ```
 
+### 6.9 停复牌 — 某天停牌的股票（V3.11.0 新增）
+
+起止时间、停牌期限、原因、预计复牌日，沪深北都有，可以查过去的日期（实测到 2020-01-06）。东财数据中心，走 `em_get()` 限流。
+2026-12-14 实测 4 只，与 §1.8 快照里标停牌的 4 只一致；越早的日期越慢（2024 年初约 5 秒、2020 年初约 11 秒）。
+
+<!-- v311-suspension:start -->
+```python
+from datetime import datetime, timedelta, timezone
+
+
+@_v39_contract
+def suspension_list(date=None):
+    """某天处于停牌状态的沪深北股票：起止时间、停牌期限、原因、预计复牌日。默认今天。
+
+    来源给的是「到那天还没结束的全部停牌」，会夹带以后才开始停的，这里按日期筛掉；所以查越早的日期要翻的页越多
+    （2020 年约 2,100 条、11 秒）。expected_resume 为 None 表示没给复牌日（重组、连续停牌常见）。没有停牌时返回空表。
+    """
+    day = _v39_date(date) if date else datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+    report = "RPT_CUSTOM_SUSPEND_DATA_INTERFACE"
+    records = _em_datacenter_strict(report, f"(MARKET=\"全部\")(DATETIME='{day}')",
+                                    "SUSPEND_START_DATE,SECURITY_CODE", "-1,1", max_rows=50000)
+    if len(records) >= 50000:
+        raise RuntimeError("东财停复牌超过 50,000 条，结果会被截断")
+    rows, seen = [], set()
+    for rec in records:
+        begin, finish = _em_day(rec["SUSPEND_START_DATE"]), _em_day(rec["SUSPEND_END_TIME"])
+        if begin is None:
+            raise RuntimeError(f"东财停复牌 {rec['SECURITY_CODE']} 没有停牌开始日期")
+        key = (rec["SECUCODE"], rec["SUSPEND_START_TIME"], rec["SUSPEND_END_TIME"])
+        if key in seen:
+            raise RuntimeError(f"东财停复牌 {rec['SECUCODE']} 出现两次，翻页结果不可信")
+        seen.add(key)
+        if begin > day or (finish is not None and finish < day):
+            continue
+        rows.append({"date": day, "code": rec["SECURITY_CODE"], "name": rec["SECURITY_NAME_ABBR"],
+                     "market": rec["TRADE_MARKET"], "suspend_from": rec["SUSPEND_START_TIME"],
+                     "suspend_to": rec["SUSPEND_END_TIME"], "duration": rec["SUSPEND_EXPIRE"],
+                     "reason": rec["SUSPEND_REASON"], "expected_resume": _em_day(rec["PREDICT_RESUME_DATE"])})
+    return _v39_frame(rows, "eastmoney", DATACENTER_URL + "?reportName=" + report,
+                      ["date", "code", "name", "market", "suspend_from", "suspend_to", "duration", "reason",
+                       "expected_resume"])
+```
+<!-- v311-suspension:end -->
+
+```python
+halted = suspension_list()                       # 今天
+past = suspension_list("2026-12-01")             # 过去某天
+```
+
 ---
